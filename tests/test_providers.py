@@ -110,6 +110,10 @@ def test_desktop_link_url_and_dropfiles(tmp_path: Path) -> None:
     url = build_whatsapp_url("+91-9876543210", "Hello Client & Co!")
     assert url == "whatsapp://send?phone=919876543210&text=Hello%20Client%20%26%20Co%21"
 
+    # Blank / whitespace message omits &text= for clean file-only sends.
+    assert build_whatsapp_url("+91-9876543210", "") == "whatsapp://send?phone=919876543210"
+    assert build_whatsapp_url("9876543210", "   ") == "whatsapp://send?phone=919876543210"
+
     drop_bytes = build_dropfiles_payload([f1, f2])
     p_files, x, y, f_nc, f_wide = struct.unpack("<IiiII", drop_bytes[:20])
     assert (p_files, x, y, f_nc, f_wide) == (20, 0, 0, 0, 1)

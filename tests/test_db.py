@@ -176,3 +176,18 @@ def test_dpapi_secret_roundtrip(tmp_path: Path) -> None:
         raw_stored = db.get_setting("cloud_api_token_encrypted")
         assert raw_stored.startswith("dpapi:")
         assert db.get_cloud_api_token() == secret
+
+        # Default v1.1.0 settings: file-only launch & Yahoo Mail SSL preset
+        assert db.get_bool_setting("prefill_default_template", True) is False
+        assert db.get_setting("email_preset") == "yahoo"
+        assert db.get_setting("email_smtp_host") == "smtp.mail.yahoo.com"
+        assert db.get_setting("email_smtp_port") == "465"
+        assert db.get_setting("email_smtp_security") == "ssl"
+        assert db.get_setting("email_default_body") == ""
+
+        # Yahoo/Google 16-char app passwords strip spaces and encrypt via DPAPI
+        db.set_email_password("abcd efgh ijkl mnop")
+        raw_epw = db.get_setting("email_password_encrypted")
+        assert raw_epw.startswith("dpapi:")
+        assert "abcd" not in raw_epw
+        assert db.get_email_password() == "abcdefghijklmnop"
