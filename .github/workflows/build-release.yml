@@ -1,0 +1,86 @@
+name: Build and Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Verify version matches git tag
+        shell: pwsh
+        run: |
+          $tagVersion = "${{ github.ref_name }}".TrimStart("v", "V")
+          $init = Get-Content "src/app/__init__.py" -Raw
+          if ($init -notmatch '__version__\s*=\s*"([^"]+)"') {
+            throw "Could not find __version__ in src/app/__init__.py"
+          }
+          $appVersion = $Matches[1]
+          Write-Host "Tag version: $tagVersion | App version: $appVersion"
+          if ($tagVersion -ne $appVersion) {
+            throw "Version mismatch! Git tag is '$tagVersion' but src/app/__init__.py has '$appVersion'."
+          }
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: Build application bundle (PyInstaller)
+        run: pyinstaller --clean --noconfirm OfficeWhatsAppSender.spec
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $tagVersion = "${{ github.ref_name }}".TrimStart("v", "V")
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DMyAppVersion=$tagVersion" "installer/setup.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $tagVersion = "${{ github.ref_name }}".TrimStart("v", "V")
+          $installerName = "OfficeWhatsAppSender-Setup-v$tagVersion.exe"
+          $installerPath = Join-Path "dist" $installerName
+          if (-not (Test-Path $installerPath)) {
+            throw "Installer not found: $installerPath"
+          }
+          $hash = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $installerName" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist/SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/OfficeWhatsAppSender-Setup-*.exe
+            dist/SHA256SUMS.txt
