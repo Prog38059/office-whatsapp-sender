@@ -137,7 +137,12 @@ class HistoryDialog(QDialog):
             ts_short = log.timestamp.replace("T", " ").replace("+00:00", "")
             self.table.setItem(row_idx, 3, QTableWidgetItem(ts_short))
 
-            mode_short = "Cloud" if log.provider_mode == "cloud_api" else "Desktop"
+            mode_labels = {
+                "cloud_api": "Cloud",
+                "email_smtp": "Email",
+                "desktop_link": "Desktop",
+            }
+            mode_short = mode_labels.get(log.provider_mode, log.provider_mode or "Desktop")
             self.table.setItem(row_idx, 4, QTableWidgetItem(mode_short))
 
         self.table.resizeRowsToContents()

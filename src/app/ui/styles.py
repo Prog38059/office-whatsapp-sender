@@ -375,6 +375,58 @@ QToolButton#ComposerToggle:hover {
     border-color: #6EE7B7;
 }
 
+#ProviderBadge[mode="email_smtp"] {
+    background-color: #EEF2FF;
+    color: #3730A3;
+    border-color: #A5B4FC;
+}
+
+/* Footer channel switcher */
+QPushButton#ChannelTab {
+    background-color: #F1F5F9;
+    color: #334155;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 8.6pt;
+    font-weight: 600;
+}
+
+QPushButton#ChannelTab:hover {
+    background-color: #E2E8F0;
+}
+
+QPushButton#ChannelTab[channel="whatsapp"]:checked {
+    background-color: #ECFDF5;
+    color: #065F46;
+    border: 1.5px solid #0D6E62;
+}
+
+QPushButton#ChannelTab[channel="email"]:checked {
+    background-color: #EEF2FF;
+    color: #3730A3;
+    border: 1.5px solid #4338CA;
+}
+
+#PrimaryButton[channel="email"] {
+    background-color: #4338CA;
+    border: 1px solid #3730A3;
+}
+
+#PrimaryButton[channel="email"]:hover {
+    background-color: #3730A3;
+}
+
+#PrimaryButton[channel="email"]:pressed {
+    background-color: #312E81;
+}
+
+#PrimaryButton[channel="email"]:disabled {
+    background-color: #9CA3AF;
+    border-color: #9CA3AF;
+    color: #F9FAFB;
+}
+
 /* List / Table views */
 QListView, QTableWidget, QTableView {
     background-color: #FFFFFF;

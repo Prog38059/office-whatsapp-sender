@@ -67,7 +67,11 @@ from app.config import (
     APP_SHORT_NAME,
     BATCH_CONFIRM_THRESHOLD,
     DEFAULT_CLOUD_API_BASE_URL,
+    DEFAULT_EMAIL_SMTP_HOST,
+    DEFAULT_EMAIL_SMTP_PORT,
+    DEFAULT_EMAIL_SMTP_SECURITY,
     DEFAULT_MAX_SCAN_MB,
+    EMAIL_MAX_ATTACHMENT_MB,
     PAN_SCAN_TIMEOUT_SEC,
     UPDATE_CHECK_DELAY_MS,
     WINDOW_DEFAULT_HEIGHT,
@@ -78,9 +82,10 @@ from app.config import (
 )
 from app.db import Client, Database, MessageTemplate, render_template, utc_now_iso
 from app.pan_scanner import ScanResult, ScanStatus, evaluate_attached_files
-from app.providers.base import STATUS_CANCELLED, SendResult
+from app.providers.base import STATUS_CANCELLED, SendResult, WhatsAppProvider
 from app.providers.cloud_api import CloudAPIProvider
 from app.providers.desktop_link import DesktopLinkProvider, copy_files_to_clipboard
+from app.providers.email_smtp import EmailSMTPProvider, total_attachment_size_mb
 from app.ui.client_manager import AddEditClientDialog, ClientManagerDialog
 from app.ui.history_view import HistoryDialog
 from app.ui.settings_view import SettingsDialog
@@ -481,11 +486,11 @@ class _PanScanRunnable(QRunnable):
 
 
 # ----------------------------------------------------------------------
-# Cloud API Batch Progress Dialog
+# Batch Progress Dialog (Cloud API & SMTP Email)
 # ----------------------------------------------------------------------
 
 
-class _CloudBatchWorker(QThread):
+class _BatchSendWorker(QThread):
     item_started = Signal(int, int, str)  # idx (1-based), total, client_name
     item_finished = Signal(object)  # SendResult
     all_done = Signal()
@@ -493,11 +498,12 @@ class _CloudBatchWorker(QThread):
     def __init__(
         self,
         *,
-        provider: CloudAPIProvider,
+        provider: WhatsAppProvider,
         clients: list[Client],
         files: list[Path],
         message_template: str,
-        wa_template_name: str,
+        wa_template_name: str = "",
+        subject_template: str = "",
     ) -> None:
         super().__init__()
         self.provider = provider
@@ -505,6 +511,7 @@ class _CloudBatchWorker(QThread):
         self.files = files
         self.message_template = message_template
         self.wa_template_name = wa_template_name
+        self.subject_template = subject_template
         self.cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -514,17 +521,26 @@ class _CloudBatchWorker(QThread):
         total = len(self.clients)
         for idx, client in enumerate(self.clients, start=1):
             self.item_started.emit(idx, total, client.name)
-            rendered = render_template(self.message_template, client, self.files)
-            result = self.provider.send_to_client(
-                client,
-                self.files,
-                rendered,
-                wa_template_name=self.wa_template_name,
-                cancel_event=self.cancel_event,
-            )
+            rendered_msg = render_template(self.message_template, client, self.files)
+            if isinstance(self.provider, EmailSMTPProvider):
+                rendered_subj = render_template(self.subject_template, client, self.files)
+                result = self.provider.send_to_client(
+                    client,
+                    self.files,
+                    rendered_msg,
+                    subject=rendered_subj,
+                    cancel_event=self.cancel_event,
+                )
+            else:
+                result = self.provider.send_to_client(
+                    client,
+                    self.files,
+                    rendered_msg,
+                    wa_template_name=self.wa_template_name,
+                    cancel_event=self.cancel_event,
+                )
             self.item_finished.emit(result)
             if self.cancel_event.is_set() and result.status == STATUS_CANCELLED:
-                # Record remaining recipients as cancelled too
                 for rem in self.clients[idx:]:
                     rem_msg = render_template(self.message_template, rem, self.files)
                     self.item_finished.emit(
@@ -548,21 +564,25 @@ class SendProgressDialog(QDialog):
         self,
         *,
         db: Database,
-        provider: CloudAPIProvider,
+        provider: WhatsAppProvider,
         clients: list[Client],
         files: list[Path],
         message_template: str,
-        wa_template_name: str,
+        wa_template_name: str = "",
+        subject_template: str = "",
+        dialog_title: str = "Sending via WhatsApp Cloud API",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.db = db
         self.files = files
+        self._is_email = provider.mode_name == "email_smtp"
+        self._email_by_id = {c.id: c.email for c in clients}
         self._sent = 0
         self._failed = 0
         self._cancelled = 0
 
-        self.setWindowTitle("Sending via WhatsApp Cloud API")
+        self.setWindowTitle(dialog_title)
         self.resize(420, 360)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
 
@@ -590,12 +610,13 @@ class SendProgressDialog(QDialog):
         btn_row.addWidget(self.action_btn)
         layout.addLayout(btn_row)
 
-        self._worker = _CloudBatchWorker(
+        self._worker = _BatchSendWorker(
             provider=provider,
             clients=clients,
             files=files,
             message_template=message_template,
             wa_template_name=wa_template_name,
+            subject_template=subject_template,
         )
         self._worker.item_started.connect(self._on_started)
         self._worker.item_finished.connect(self._on_finished)
@@ -618,9 +639,14 @@ class SendProgressDialog(QDialog):
             error_detail=result.error_detail,
         )
         self.progress.setValue(self.progress.value() + 1)
+        target_addr = (
+            self._email_by_id.get(result.client_id or -1, "") or result.mobile
+            if self._is_email
+            else result.mobile
+        )
         if result.status == "SENT":
             self._sent += 1
-            self.log_box.appendPlainText(f"✓ SENT — {result.client_name} ({result.mobile})")
+            self.log_box.appendPlainText(f"✓ SENT — {result.client_name} ({target_addr})")
         elif result.status == "CANCELLED":
             self._cancelled += 1
             self.log_box.appendPlainText(f"⊘ CANCELLED — {result.client_name}")
@@ -741,11 +767,16 @@ class DesktopQueueDialog(QDialog):
     def _show_and_open_current(self) -> None:
         total = len(self.clients)
         client = self._current_client()
-        rendered = render_template(self.message_template, client, self.files)
+        rendered = (
+            render_template(self.message_template, client, self.files)
+            if self.message_template.strip()
+            else ""
+        )
         self.step_label.setText(f"Client {self._index + 1} of {total} — Ready")
         pan_part = f" · PAN: {client.pan}" if client.pan else ""
         self.client_info_label.setText(f"{client.name} ({client.mobile}){pan_part}")
         self.msg_preview.setPlainText(rendered)
+        self.msg_preview.setVisible(bool(rendered))
 
         is_last = self._index >= total - 1
         self.next_btn.setText("Finish ✓" if is_last else "Next →")
@@ -754,7 +785,11 @@ class DesktopQueueDialog(QDialog):
 
     def _open_current(self) -> None:
         client = self._current_client()
-        rendered = render_template(self.message_template, client, self.files)
+        rendered = (
+            render_template(self.message_template, client, self.files)
+            if self.message_template.strip()
+            else ""
+        )
         result = self.provider.send_to_client(client, self.files, rendered)
         if self._index not in self._opened_indices:
             self.db.add_send_log(
@@ -775,9 +810,14 @@ class DesktopQueueDialog(QDialog):
         elif self.files:
             if result.error_detail:
                 self.clip_banner.setText(f"⚠ {result.error_detail}")
-            else:
+            elif rendered:
                 self.clip_banner.setText(
                     f"✓ {len(self.files)} file(s) copied to clipboard! "
+                    "In WhatsApp Desktop, press Ctrl+V then Enter to send."
+                )
+            else:
+                self.clip_banner.setText(
+                    f"✓ {len(self.files)} file(s) copied to clipboard (no message — file only). "
                     "In WhatsApp Desktop, press Ctrl+V then Enter to send."
                 )
         else:
@@ -847,6 +887,12 @@ class MainWindow(QMainWindow):
         self._update_check_worker = None
         self._update_dl_worker = None
         self._selected_filter_only = False
+        self._send_channel = self.db.get_setting("last_send_channel", "whatsapp")
+        if self._send_channel not in ("whatsapp", "email"):
+            self._send_channel = "whatsapp"
+        self._wa_message_text = ""
+        self._email_message_text = self.db.get_setting("email_default_body", "")
+        self._wa_template_index = 0
 
         self.setWindowTitle(APP_SHORT_NAME)
         icon_path = get_resource_path("assets/app_icon.ico")
@@ -865,8 +911,8 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._position_window()
         self._load_templates()
+        self._apply_channel_ui(save=False)
         self._refresh_groups()
-        self._refresh_provider_badge()
         self._reload_clients()
         self._update_footer_summary()
 
@@ -1120,7 +1166,7 @@ class MainWindow(QMainWindow):
         self.composer_toggle.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
-        self.composer_toggle.setText("▸  Message / Template Composer")
+        self.composer_toggle.setText("▸  Message (None — file only)")
         self.composer_toggle.toggled.connect(self._toggle_composer)
         body_layout.addWidget(self.composer_toggle)
 
@@ -1131,19 +1177,38 @@ class MainWindow(QMainWindow):
         comp_layout.setContentsMargins(8, 7, 8, 7)
         comp_layout.setSpacing(5)
 
-        tpl_row = QHBoxLayout()
+        self.subject_row_widget = QWidget()
+        self.subject_row_widget.setStyleSheet("background: transparent;")
+        subj_row = QHBoxLayout(self.subject_row_widget)
+        subj_row.setContentsMargins(0, 0, 0, 0)
+        subj_row.addWidget(QLabel("Subject:"))
+        self.email_subject_edit = QLineEdit(
+            self.db.get_setting("email_default_subject", "")
+        )
+        self.email_subject_edit.setPlaceholderText(
+            "Optional (leave blank for none; e.g. {filename})"
+        )
+        self.email_subject_edit.textChanged.connect(self._update_composer_toggle_label)
+        subj_row.addWidget(self.email_subject_edit, 1)
+        self.subject_row_widget.setVisible(False)
+        comp_layout.addWidget(self.subject_row_widget)
+
+        self.tpl_row_widget = QWidget()
+        self.tpl_row_widget.setStyleSheet("background: transparent;")
+        tpl_row = QHBoxLayout(self.tpl_row_widget)
+        tpl_row.setContentsMargins(0, 0, 0, 0)
         tpl_row.addWidget(QLabel("Template:"))
         self.template_combo = QComboBox()
         self.template_combo.currentIndexChanged.connect(self._on_template_selected)
         tpl_row.addWidget(self.template_combo, 1)
-        comp_layout.addLayout(tpl_row)
+        comp_layout.addWidget(self.tpl_row_widget)
 
         self.message_edit = QPlainTextEdit()
         self.message_edit.setFixedHeight(62)
         self.message_edit.setPlaceholderText(
-            "Type message... Placeholders: {name}, {pan}, {filename}, {file_count}, {date}"
+            "Optional message (blank = file only). Placeholders: {name}, {pan}, {filename}, {file_count}, {date}"
         )
-        self.message_edit.textChanged.connect(self._update_message_preview)
+        self.message_edit.textChanged.connect(self._on_message_text_changed)
         comp_layout.addWidget(self.message_edit)
 
         self.preview_label = QLabel("")
@@ -1159,7 +1224,28 @@ class MainWindow(QMainWindow):
         footer.setObjectName("FooterBar")
         foot_layout = QVBoxLayout(footer)
         foot_layout.setContentsMargins(12, 8, 12, 10)
-        foot_layout.setSpacing(7)
+        foot_layout.setSpacing(6)
+
+        channel_row = QHBoxLayout()
+        channel_row.setSpacing(6)
+        self.ch_whatsapp_btn = QPushButton("WhatsApp")
+        self.ch_whatsapp_btn.setObjectName("ChannelTab")
+        self.ch_whatsapp_btn.setProperty("channel", "whatsapp")
+        self.ch_whatsapp_btn.setCheckable(True)
+        self.ch_whatsapp_btn.setChecked(self._send_channel == "whatsapp")
+        self.ch_whatsapp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ch_whatsapp_btn.clicked.connect(lambda: self._switch_channel("whatsapp"))
+        channel_row.addWidget(self.ch_whatsapp_btn, 1)
+
+        self.ch_email_btn = QPushButton("✉ Email")
+        self.ch_email_btn.setObjectName("ChannelTab")
+        self.ch_email_btn.setProperty("channel", "email")
+        self.ch_email_btn.setCheckable(True)
+        self.ch_email_btn.setChecked(self._send_channel == "email")
+        self.ch_email_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ch_email_btn.clicked.connect(lambda: self._switch_channel("email"))
+        channel_row.addWidget(self.ch_email_btn, 1)
+        foot_layout.addLayout(channel_row)
 
         summary_row = QHBoxLayout()
         self.summary_label = QLabel("0 clients · 0 files selected")
@@ -1171,6 +1257,14 @@ class MainWindow(QMainWindow):
         summary_row.addWidget(self.provider_badge)
         foot_layout.addLayout(summary_row)
 
+        self.email_warning_label = QLabel("")
+        self.email_warning_label.setWordWrap(True)
+        self.email_warning_label.setVisible(False)
+        self.email_warning_label.setStyleSheet(
+            "color: #92400E; font-size: 8.1pt; font-weight: 600; background: transparent;"
+        )
+        foot_layout.addWidget(self.email_warning_label)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         self.cancel_btn = QPushButton("Cancel")
@@ -1179,6 +1273,7 @@ class MainWindow(QMainWindow):
 
         self.send_btn = QPushButton("Send via WhatsApp")
         self.send_btn.setObjectName("PrimaryButton")
+        self.send_btn.setProperty("channel", "whatsapp")
         self.send_btn.setEnabled(False)
         self.send_btn.clicked.connect(self._on_send_clicked)
         btn_row.addWidget(self.send_btn, 1)
@@ -1560,29 +1655,118 @@ class MainWindow(QMainWindow):
         all_active = self.db.search_clients(include_archived=False)
         return [c for c in all_active if c.id in ids]
 
+    def _switch_channel(self, channel: str) -> None:
+        if channel == self._send_channel:
+            self.ch_whatsapp_btn.setChecked(channel == "whatsapp")
+            self.ch_email_btn.setChecked(channel == "email")
+            return
+        # Save current composer text for the channel we are leaving.
+        if self._send_channel == "whatsapp":
+            self._wa_message_text = self.message_edit.toPlainText()
+            self._wa_template_index = self.template_combo.currentIndex()
+        else:
+            self._email_message_text = self.message_edit.toPlainText()
+
+        self._send_channel = channel
+        self._apply_channel_ui(save=True)
+
+    def _apply_channel_ui(self, *, save: bool = False) -> None:
+        is_email = self._send_channel == "email"
+        if save:
+            self.db.set_setting("last_send_channel", self._send_channel)
+
+        self.ch_whatsapp_btn.setChecked(not is_email)
+        self.ch_email_btn.setChecked(is_email)
+        self.subject_row_widget.setVisible(is_email)
+        self.tpl_row_widget.setVisible(not is_email)
+
+        self.message_edit.blockSignals(True)
+        if is_email:
+            self.message_edit.setPlainText(self._email_message_text)
+        else:
+            self.message_edit.setPlainText(self._wa_message_text)
+            self.template_combo.blockSignals(True)
+            if 0 <= self._wa_template_index < self.template_combo.count():
+                self.template_combo.setCurrentIndex(self._wa_template_index)
+            self.template_combo.blockSignals(False)
+        self.message_edit.blockSignals(False)
+
+        self.send_btn.setText("Send via Email" if is_email else "Send via WhatsApp")
+        self.send_btn.setProperty("channel", "email" if is_email else "whatsapp")
+        self.send_btn.style().unpolish(self.send_btn)
+        self.send_btn.style().polish(self.send_btn)
+
+        self._refresh_provider_badge()
+        self._update_composer_toggle_label()
+        self._update_message_preview()
+        self._update_footer_summary()
+
     def _update_footer_summary(self) -> None:
         c_count = len(self.client_model.selected_ids())
         f_count = len(self._attached_files)
         c_word = "client" if c_count == 1 else "clients"
         f_word = "file" if f_count == 1 else "files"
         self.summary_label.setText(f"{c_count} {c_word} · {f_count} {f_word} selected")
-        self.send_btn.setEnabled(c_count > 0)
+
+        if self._send_channel == "email":
+            selected = self._selected_clients()
+            with_email = [c for c in selected if c.email.strip()]
+            missing = len(selected) - len(with_email)
+            if missing > 0:
+                noun = "client has" if missing == 1 else "clients have"
+                self.email_warning_label.setText(
+                    f"⚠ {missing} selected {noun} no email address (will be skipped)"
+                )
+                self.email_warning_label.setVisible(True)
+            else:
+                self.email_warning_label.setVisible(False)
+            self.send_btn.setEnabled(len(with_email) > 0)
+        else:
+            self.email_warning_label.setVisible(False)
+            self.send_btn.setEnabled(c_count > 0)
 
     def _refresh_provider_badge(self) -> None:
-        mode = self.db.get_setting("provider_mode", "desktop_link")
-        if mode == "cloud_api":
-            self.provider_badge.setText("Cloud API")
+        if self._send_channel == "email":
+            host = self.db.get_setting("email_smtp_host", DEFAULT_EMAIL_SMTP_HOST).lower()
+            self.provider_badge.setText("Yahoo SMTP" if "yahoo" in host else "SMTP Email")
+            mode = "email_smtp"
         else:
-            self.provider_badge.setText("Desktop")
+            mode = self.db.get_setting("provider_mode", "desktop_link")
+            if mode == "cloud_api":
+                self.provider_badge.setText("Cloud API")
+            else:
+                self.provider_badge.setText("Desktop")
         self.provider_badge.setProperty("mode", mode)
         self.provider_badge.style().unpolish(self.provider_badge)
         self.provider_badge.style().polish(self.provider_badge)
 
+    def _update_composer_toggle_label(self) -> None:
+        arrow = "▾" if self.composer_toggle.isChecked() else "▸"
+        if self._send_channel == "email":
+            has_subj = bool(self.email_subject_edit.text().strip())
+            has_body = bool(self.message_edit.toPlainText().strip())
+            if not has_subj and not has_body:
+                label = f"{arrow}  Email Subject & Message (Blank — file only)"
+            elif has_subj and has_body:
+                label = f"{arrow}  Email Subject & Message (Added)"
+            elif has_subj:
+                label = f"{arrow}  Email Subject & Message (Subject only)"
+            else:
+                label = f"{arrow}  Email Subject & Message (Body added)"
+        else:
+            data = self.template_combo.currentData()
+            body = self.message_edit.toPlainText().strip()
+            if not body:
+                label = f"{arrow}  Message (None — file only)"
+            elif isinstance(data, MessageTemplate):
+                label = f"{arrow}  Message (Template: {data.title})"
+            else:
+                label = f"{arrow}  Message (Custom)"
+        self.composer_toggle.setText(label)
+
     def _toggle_composer(self, expanded: bool) -> None:
         self.composer_panel.setVisible(expanded)
-        self.composer_toggle.setText(
-            ("▾  " if expanded else "▸  ") + "Message / Template Composer"
-        )
+        self._update_composer_toggle_label()
         if expanded:
             self._update_message_preview()
 
@@ -1590,20 +1774,69 @@ class MainWindow(QMainWindow):
         self._templates = self.db.list_templates()
         self.template_combo.blockSignals(True)
         self.template_combo.clear()
-        self.template_combo.addItem("Custom message", None)
+        self.template_combo.addItem("None (file only — no message)", None)
+        self.template_combo.addItem("Custom message", "__custom__")
         for tpl in self._templates:
             label = f"★ {tpl.title}" if tpl.is_default else tpl.title
             self.template_combo.addItem(label, tpl)
         self.template_combo.blockSignals(False)
-        if self._templates:
-            self.template_combo.setCurrentIndex(1)
-            self.message_edit.setPlainText(self._templates[0].body)
+
+        prefill = self.db.get_bool_setting("prefill_default_template", False)
+        if prefill and self._templates:
+            self._wa_template_index = 2
+            self._wa_message_text = self._templates[0].body
+        else:
+            self._wa_template_index = 0
+            self._wa_message_text = ""
+
+        if self._send_channel == "whatsapp":
+            self.template_combo.blockSignals(True)
+            self.template_combo.setCurrentIndex(self._wa_template_index)
+            self.template_combo.blockSignals(False)
+            self.message_edit.blockSignals(True)
+            self.message_edit.setPlainText(self._wa_message_text)
+            self.message_edit.blockSignals(False)
+
+        self._update_composer_toggle_label()
         self._update_message_preview()
 
     def _on_template_selected(self, idx: int) -> None:
-        tpl: MessageTemplate | None = self.template_combo.itemData(idx)
-        if tpl is not None:
-            self.message_edit.setPlainText(tpl.body)
+        data = self.template_combo.itemData(idx)
+        self._wa_template_index = idx
+        self.message_edit.blockSignals(True)
+        if data is None:
+            self.message_edit.clear()
+            self._wa_message_text = ""
+        elif isinstance(data, MessageTemplate):
+            self.message_edit.setPlainText(data.body)
+            self._wa_message_text = data.body
+        # When user selects "Custom message" ("__custom__"), keep current text.
+        self.message_edit.blockSignals(False)
+        self._update_composer_toggle_label()
+        self._update_message_preview()
+
+    def _on_message_text_changed(self) -> None:
+        text = self.message_edit.toPlainText()
+        if self._send_channel == "email":
+            self._email_message_text = text
+        else:
+            self._wa_message_text = text
+            cur_data = self.template_combo.currentData()
+            # Automatically switch dropdown to Custom (or None if emptied) without wiping text.
+            if not text.strip():
+                if cur_data is not None:
+                    self.template_combo.blockSignals(True)
+                    self.template_combo.setCurrentIndex(0)
+                    self.template_combo.blockSignals(False)
+                    self._wa_template_index = 0
+            elif cur_data is None or (
+                isinstance(cur_data, MessageTemplate) and text != cur_data.body
+            ):
+                self.template_combo.blockSignals(True)
+                self.template_combo.setCurrentIndex(1)
+                self.template_combo.blockSignals(False)
+                self._wa_template_index = 1
+        self._update_composer_toggle_label()
         self._update_message_preview()
 
     def _update_message_preview(self) -> None:
@@ -1640,6 +1873,11 @@ class MainWindow(QMainWindow):
 
         files = [Path(p) for p in self._attached_files]
         message_template = self.message_edit.toPlainText().strip()
+
+        if self._send_channel == "email":
+            self._send_via_email(clients, files, message_template)
+            return
+
         if not files and not message_template:
             QMessageBox.information(
                 self,
@@ -1673,7 +1911,10 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-            selected_tpl: MessageTemplate | None = self.template_combo.currentData()
+            selected_data = self.template_combo.currentData()
+            selected_tpl = (
+                selected_data if isinstance(selected_data, MessageTemplate) else None
+            )
             wa_tpl = (
                 selected_tpl.wa_approved_template_name
                 if selected_tpl and selected_tpl.wa_approved_template_name
@@ -1693,6 +1934,7 @@ class MainWindow(QMainWindow):
                 files=files,
                 message_template=message_template,
                 wa_template_name=wa_tpl,
+                dialog_title="Sending via WhatsApp Cloud API",
                 parent=self,
             )
             dlg.exec()
@@ -1707,6 +1949,97 @@ class MainWindow(QMainWindow):
                 parent=self,
             )
             dlg.exec()
+
+    def _send_via_email(
+        self,
+        clients: list[Client],
+        files: list[Path],
+        message_template: str,
+    ) -> None:
+        subject_template = self.email_subject_edit.text().strip()
+        if not files and not subject_template and not message_template:
+            QMessageBox.information(
+                self,
+                "Nothing to Send",
+                "Attach at least one file or enter an email subject/message.",
+            )
+            return
+
+        with_email = [c for c in clients if c.email.strip()]
+        skipped = len(clients) - len(with_email)
+        if not with_email:
+            QMessageBox.warning(
+                self,
+                "No Email Addresses",
+                "None of the selected clients have an email address saved.",
+            )
+            return
+
+        host = self.db.get_setting("email_smtp_host", DEFAULT_EMAIL_SMTP_HOST).strip()
+        try:
+            port = int(self.db.get_setting("email_smtp_port", str(DEFAULT_EMAIL_SMTP_PORT)))
+        except ValueError:
+            port = DEFAULT_EMAIL_SMTP_PORT
+        security = self.db.get_setting("email_smtp_security", DEFAULT_EMAIL_SMTP_SECURITY)
+        from_addr = self.db.get_setting("email_from_address", "").strip()
+        password = self.db.get_email_password().strip()
+        if not host or not from_addr or not password:
+            QMessageBox.warning(
+                self,
+                "Email Not Configured",
+                "Please configure your Yahoo Mail / SMTP email address and "
+                "App Password in Settings → Email Sending (Yahoo Mail / SMTP).",
+            )
+            return
+
+        total_mb = total_attachment_size_mb(files)
+        if total_mb > EMAIL_MAX_ATTACHMENT_MB:
+            ans = QMessageBox.question(
+                self,
+                "Large Attachments Warning",
+                f"Total attachment size is {total_mb:.1f} MB, which exceeds the "
+                f"{EMAIL_MAX_ATTACHMENT_MB} MB limit for Yahoo Mail / Gmail.\n\n"
+                "Try sending anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        if len(with_email) >= BATCH_CONFIRM_THRESHOLD:
+            skip_note = f" ({skipped} without email will be skipped.)" if skipped else ""
+            ans = QMessageBox.question(
+                self,
+                "Confirm Bulk Email",
+                f"You are about to email {len(files)} file(s) individually to "
+                f"{len(with_email)} clients.{skip_note}\n"
+                "Each client receives a separate email (addresses stay private).\n\nProceed?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        provider = EmailSMTPProvider(
+            host=host,
+            port=port,
+            security=security,
+            from_address=from_addr,
+            password=password,
+            sender_name=self.db.get_setting("email_display_name", ""),
+            default_bcc=self.db.get_setting("email_default_bcc", ""),
+        )
+        dlg = SendProgressDialog(
+            db=self.db,
+            provider=provider,
+            clients=with_email,
+            files=files,
+            message_template=message_template,
+            subject_template=subject_template,
+            dialog_title=f"Sending via Email ({provider.display_name})",
+            parent=self,
+        )
+        dlg.exec()
 
     # ------------------------------------------------------------------
     # Menu dialogs
@@ -1727,8 +2060,18 @@ class MainWindow(QMainWindow):
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self.db, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._email_message_text = self.db.get_setting("email_default_body", "")
+            self.email_subject_edit.setText(
+                self.db.get_setting("email_default_subject", "")
+            )
             self._refresh_provider_badge()
             self._load_templates()
+            if self._send_channel == "email":
+                self.message_edit.blockSignals(True)
+                self.message_edit.setPlainText(self._email_message_text)
+                self.message_edit.blockSignals(False)
+            self._update_composer_toggle_label()
+            self._update_message_preview()
             if dlg.found_update_info is not None:
                 self._show_update_available(dlg.found_update_info)
 

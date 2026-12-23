@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -31,6 +32,9 @@ from PySide6.QtWidgets import (
 from app import __version__
 from app.config import (
     DEFAULT_CLOUD_API_BASE_URL,
+    DEFAULT_EMAIL_SMTP_HOST,
+    DEFAULT_EMAIL_SMTP_PORT,
+    DEFAULT_EMAIL_SMTP_SECURITY,
     DEFAULT_GITHUB_REPO,
     get_default_db_path,
 )
@@ -43,6 +47,7 @@ from app.context_menu import (
     remove_sendto_shortcut,
 )
 from app.db import Database, MessageTemplate
+from app.providers.email_smtp import SMTP_PRESETS, EmailSMTPProvider, send_test_email
 from app.updater import check_for_update, is_valid_repo_slug
 
 
@@ -150,6 +155,14 @@ class SettingsDialog(QDialog):
         cur_dock = db.get_setting("dock_position", "center")
         self.dock_combo.setCurrentIndex(1 if cur_dock == "right" else 0)
         win_form.addRow("Launch position:", self.dock_combo)
+
+        self.prefill_tpl_cb = QCheckBox(
+            "Pre-fill default WhatsApp template on launch (off = file only)"
+        )
+        self.prefill_tpl_cb.setChecked(
+            db.get_bool_setting("prefill_default_template", False)
+        )
+        win_form.addRow(self.prefill_tpl_cb)
         layout.addWidget(win_group)
 
         # 2. WhatsApp Provider
@@ -214,6 +227,99 @@ class SettingsDialog(QDialog):
         prov_layout.addWidget(self.cloud_fields)
         layout.addWidget(prov_group)
         self._toggle_cloud_fields()
+
+        # 2b. Email (Yahoo Mail / SMTP)
+        email_group = QGroupBox("Email Sending (Yahoo Mail / SMTP)")
+        ef = QFormLayout(email_group)
+        ef.setSpacing(6)
+
+        self.email_preset_combo = QComboBox()
+        for key, label, host, port, security in SMTP_PRESETS:
+            self.email_preset_combo.addItem(label, (key, host, port, security))
+        cur_preset = db.get_setting("email_preset", "yahoo")
+        for i, (key, *_rest) in enumerate(SMTP_PRESETS):
+            if key == cur_preset:
+                self.email_preset_combo.setCurrentIndex(i)
+                break
+        self.email_preset_combo.currentIndexChanged.connect(self._on_email_preset_changed)
+        ef.addRow("Mail Provider:", self.email_preset_combo)
+
+        self.smtp_host_input = QLineEdit(
+            db.get_setting("email_smtp_host", DEFAULT_EMAIL_SMTP_HOST)
+        )
+        self.smtp_host_input.setPlaceholderText("smtp.mail.yahoo.com")
+        ef.addRow("SMTP Host:", self.smtp_host_input)
+
+        port_sec_row = QHBoxLayout()
+        self.smtp_port_spin = QSpinBox()
+        self.smtp_port_spin.setRange(1, 65535)
+        try:
+            self.smtp_port_spin.setValue(
+                int(db.get_setting("email_smtp_port", str(DEFAULT_EMAIL_SMTP_PORT)))
+            )
+        except ValueError:
+            self.smtp_port_spin.setValue(DEFAULT_EMAIL_SMTP_PORT)
+        port_sec_row.addWidget(self.smtp_port_spin)
+
+        self.smtp_security_combo = QComboBox()
+        self.smtp_security_combo.addItem("SSL/TLS (465)", "ssl")
+        self.smtp_security_combo.addItem("STARTTLS (587)", "starttls")
+        cur_sec = db.get_setting("email_smtp_security", DEFAULT_EMAIL_SMTP_SECURITY)
+        self.smtp_security_combo.setCurrentIndex(1 if cur_sec == "starttls" else 0)
+        port_sec_row.addWidget(self.smtp_security_combo, 1)
+        ef.addRow("Port / Security:", port_sec_row)
+
+        self.email_from_input = QLineEdit(db.get_setting("email_from_address", ""))
+        self.email_from_input.setPlaceholderText("yourfirm@yahoo.com")
+        ef.addRow("From Email:", self.email_from_input)
+
+        self.email_name_input = QLineEdit(db.get_setting("email_display_name", ""))
+        self.email_name_input.setPlaceholderText("Optional sender name (e.g. ABC & Associates)")
+        ef.addRow("Display Name:", self.email_name_input)
+
+        epw_row = QHBoxLayout()
+        self.email_pw_input = QLineEdit()
+        self.email_pw_input.setEchoMode(QLineEdit.EchoMode.Password)
+        existing_epw = db.get_email_password()
+        if existing_epw:
+            self.email_pw_input.setText(existing_epw)
+        self.email_pw_input.setPlaceholderText("16-char Yahoo / Gmail App Password")
+        epw_row.addWidget(self.email_pw_input, 1)
+        clear_epw_btn = QPushButton("Clear")
+        clear_epw_btn.clicked.connect(self.email_pw_input.clear)
+        epw_row.addWidget(clear_epw_btn)
+        ef.addRow("App Password:", epw_row)
+
+        self.email_bcc_input = QLineEdit(db.get_setting("email_default_bcc", ""))
+        self.email_bcc_input.setPlaceholderText("Optional firm archive copy (e.g. records@yahoo.com)")
+        ef.addRow("Default BCC:", self.email_bcc_input)
+
+        self.email_subject_input = QLineEdit(db.get_setting("email_default_subject", ""))
+        self.email_subject_input.setPlaceholderText("Optional (leave blank for none; supports {filename})")
+        ef.addRow("Default Subject:", self.email_subject_input)
+
+        self.email_body_input = QPlainTextEdit(db.get_setting("email_default_body", ""))
+        self.email_body_input.setPlaceholderText("Optional default message (leave blank for file only)")
+        self.email_body_input.setFixedHeight(58)
+        ef.addRow("Default Body:", self.email_body_input)
+
+        yahoo_note = QLabel(
+            "ℹ Yahoo Mail setup: Account Info → Account Security → Generate app password "
+            "(16 chars). Do NOT use your regular Yahoo password. Password is encrypted "
+            "locally with Windows DPAPI."
+        )
+        yahoo_note.setWordWrap(True)
+        yahoo_note.setObjectName("MutedLabel")
+        ef.addRow(yahoo_note)
+
+        test_email_row = QHBoxLayout()
+        self.test_email_btn = QPushButton("Send Test Email...")
+        self.test_email_btn.clicked.connect(self._send_test_email)
+        test_email_row.addWidget(self.test_email_btn)
+        test_email_row.addStretch(1)
+        ef.addRow(test_email_row)
+
+        layout.addWidget(email_group)
 
         # 3. PAN Scanner
         pan_group = QGroupBox("PAN Auto-Detection Scanner")
@@ -361,6 +467,50 @@ class SettingsDialog(QDialog):
     def _toggle_cloud_fields(self) -> None:
         self.cloud_fields.setEnabled(self.mode_cloud_radio.isChecked())
 
+    def _on_email_preset_changed(self) -> None:
+        data = self.email_preset_combo.currentData()
+        if not data:
+            return
+        key, host, port, security = data
+        if key != "custom":
+            self.smtp_host_input.setText(host)
+            self.smtp_port_spin.setValue(port)
+            self.smtp_security_combo.setCurrentIndex(1 if security == "starttls" else 0)
+
+    def _send_test_email(self) -> None:
+        default_to = self.email_from_input.text().strip()
+        target, ok = QInputDialog.getText(
+            self,
+            "Send Test Email",
+            "Send a test email to verify your SMTP settings:",
+            text=default_to,
+        )
+        if not ok or not target.strip():
+            return
+        provider = EmailSMTPProvider(
+            host=self.smtp_host_input.text().strip(),
+            port=self.smtp_port_spin.value(),
+            security=self.smtp_security_combo.currentData(),
+            from_address=self.email_from_input.text().strip(),
+            password=self.email_pw_input.text(),
+            sender_name=self.email_name_input.text().strip(),
+            default_bcc="",
+        )
+        self.test_email_btn.setEnabled(False)
+        self.test_email_btn.setText("Sending...")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            QApplication.processEvents()
+            success, msg = send_test_email(provider, target.strip())
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.test_email_btn.setEnabled(True)
+            self.test_email_btn.setText("Send Test Email...")
+        if success:
+            QMessageBox.information(self, "SMTP Test Passed", msg)
+        else:
+            QMessageBox.warning(self, "SMTP Test Failed", msg)
+
     def _refresh_integration_status(self) -> None:
         ctx_ok = is_context_menu_registered()
         st_ok = is_sendto_registered()
@@ -486,6 +636,9 @@ class SettingsDialog(QDialog):
     def _save_settings(self) -> None:
         self.db.set_bool_setting("always_on_top", self.always_on_top_cb.isChecked())
         self.db.set_setting("dock_position", self.dock_combo.currentData())
+        self.db.set_bool_setting(
+            "prefill_default_template", self.prefill_tpl_cb.isChecked()
+        )
         self.db.set_setting(
             "provider_mode",
             "cloud_api" if self.mode_cloud_radio.isChecked() else "desktop_link",
@@ -504,6 +657,22 @@ class SettingsDialog(QDialog):
             "cloud_api_base_url",
             self.api_base_input.text().strip() or DEFAULT_CLOUD_API_BASE_URL,
         )
+        preset_data = self.email_preset_combo.currentData()
+        if preset_data:
+            self.db.set_setting("email_preset", preset_data[0])
+        self.db.set_setting("email_smtp_host", self.smtp_host_input.text().strip())
+        self.db.set_setting("email_smtp_port", str(self.smtp_port_spin.value()))
+        self.db.set_setting("email_smtp_security", self.smtp_security_combo.currentData())
+        self.db.set_setting("email_from_address", self.email_from_input.text().strip())
+        self.db.set_setting("email_display_name", self.email_name_input.text().strip())
+        try:
+            self.db.set_email_password(self.email_pw_input.text())
+        except Exception as exc:
+            QMessageBox.warning(self, "Password Encryption Failed", str(exc))
+            return
+        self.db.set_setting("email_default_bcc", self.email_bcc_input.text().strip())
+        self.db.set_setting("email_default_subject", self.email_subject_input.text().strip())
+        self.db.set_setting("email_default_body", self.email_body_input.toPlainText().strip())
         self.db.set_bool_setting("scan_content_enabled", self.scan_content_cb.isChecked())
         self.db.set_bool_setting("pan_strict_regex", self.strict_pan_cb.isChecked())
         self.db.set_setting("max_scan_mb", str(self.max_scan_spin.value()))
