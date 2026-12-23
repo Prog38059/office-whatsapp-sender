@@ -14,6 +14,9 @@ from typing import Iterable
 
 from app.config import (
     DEFAULT_CLOUD_API_BASE_URL,
+    DEFAULT_EMAIL_SMTP_HOST,
+    DEFAULT_EMAIL_SMTP_PORT,
+    DEFAULT_EMAIL_SMTP_SECURITY,
     DEFAULT_GITHUB_REPO,
     DEFAULT_MAX_SCAN_MB,
     get_default_db_path,
@@ -207,6 +210,18 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "pan_strict_regex": "1",
     "max_scan_mb": str(DEFAULT_MAX_SCAN_MB),
     "last_update_check": "",
+    "prefill_default_template": "0",
+    "last_send_channel": "whatsapp",
+    "email_preset": "yahoo",
+    "email_smtp_host": DEFAULT_EMAIL_SMTP_HOST,
+    "email_smtp_port": str(DEFAULT_EMAIL_SMTP_PORT),
+    "email_smtp_security": DEFAULT_EMAIL_SMTP_SECURITY,
+    "email_from_address": "",
+    "email_display_name": "",
+    "email_password_encrypted": "",
+    "email_default_bcc": "",
+    "email_default_subject": "",
+    "email_default_body": "",
 }
 
 
@@ -890,3 +905,18 @@ class Database:
     def set_cloud_api_token(self, plaintext: str) -> None:
         encrypted = protect_secret(plaintext.strip()) if plaintext.strip() else ""
         self.set_setting("cloud_api_token_encrypted", encrypted)
+
+    def get_email_password(self) -> str:
+        stored = self.get_setting("email_password_encrypted", "")
+        if not stored:
+            return ""
+        try:
+            return unprotect_secret(stored)
+        except Exception:
+            return ""
+
+    def set_email_password(self, plaintext: str) -> None:
+        # Remove spaces often shown when copying 16-char Yahoo/Google App Passwords.
+        cleaned = (plaintext or "").replace(" ", "").strip()
+        encrypted = protect_secret(cleaned) if cleaned else ""
+        self.set_setting("email_password_encrypted", encrypted)

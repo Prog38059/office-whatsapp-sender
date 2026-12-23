@@ -27,9 +27,11 @@ GMEM_ZEROINIT = 0x0040
 
 
 def build_whatsapp_url(e164_mobile: str, message: str = "") -> str:
-    """Build whatsapp://send URL with normalized phone and URL-encoded message."""
+    """Build whatsapp://send URL with normalized phone and optional URL-encoded message."""
     digits = mobile_for_whatsapp(e164_mobile)
-    encoded_text = quote(message or "", safe="")
+    if not (message or "").strip():
+        return f"whatsapp://send?phone={digits}"
+    encoded_text = quote(message, safe="")
     return f"whatsapp://send?phone={digits}&text={encoded_text}"
 
 

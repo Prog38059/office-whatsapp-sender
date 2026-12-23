@@ -33,6 +33,10 @@ DEFAULT_MAX_TEXT_BYTES = 2 * 1024 * 1024  # 2 MB cap for plain-text formats
 # Sending safeguards
 BATCH_CONFIRM_THRESHOLD = 5
 DEFAULT_CLOUD_API_BASE_URL = "https://graph.facebook.com/v21.0"
+EMAIL_MAX_ATTACHMENT_MB = 25
+DEFAULT_EMAIL_SMTP_HOST = "smtp.mail.yahoo.com"
+DEFAULT_EMAIL_SMTP_PORT = 465
+DEFAULT_EMAIL_SMTP_SECURITY = "ssl"
 
 # Auto-updater defaults
 UPDATE_CHECK_DELAY_MS = 3000
