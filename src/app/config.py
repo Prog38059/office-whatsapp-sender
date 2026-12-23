@@ -14,9 +14,9 @@ EXE_NAME = "OfficeWhatsAppSender.exe"
 IPC_SERVER_NAME = "OfficeWhatsAppSender_IPC_v1"
 IPC_DEBOUNCE_MS = 350
 
-# Set to "<OWNER>/office-whatsapp-sender" once the public GitHub repository is created.
+# Public GitHub repository slug used by the zero-token auto-updater.
 # Can also be overridden in Settings without rebuilding.
-DEFAULT_GITHUB_REPO = "OWNER/office-whatsapp-sender"
+DEFAULT_GITHUB_REPO = "Prog38059/office-whatsapp-sender"
 
 # Strict portrait tablet geometry
 WINDOW_DEFAULT_WIDTH = 460
