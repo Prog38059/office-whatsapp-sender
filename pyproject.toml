@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "office-whatsapp-sender"
-version = "1.0.0"
+version = "1.1.0"
 description = "Compact Windows desktop client contact manager and WhatsApp file/message sender for CA offices"
 requires-python = ">=3.11"
 

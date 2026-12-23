@@ -13,9 +13,10 @@ A lightweight, compact (`460 × 780 px` portrait), offline-first Windows desktop
   - 1 file with 2+ unique PANs → does not auto-select.
   - 2+ files (even with the same PAN) → does not auto-select.
   - 0 PANs → does not auto-select.
-- **Pluggable WhatsApp Sending Engine:**
-  - **Mode B (Default):** WhatsApp Desktop / Web Assisted Queue — opens `whatsapp://send?phone=...&text=...` and copies attached files to clipboard (`CF_HDROP`) so staff press `Ctrl+V` → `Enter`. Zero API setup and zero ban risk.
-  - **Mode A (Optional):** Official WhatsApp Business Cloud API (Meta Graph API) with Windows DPAPI-encrypted access token, retry/backoff, and approved template support.
+- **Pluggable WhatsApp & Email Sending Engine:**
+  - **WhatsApp Desktop Mode (Default):** Opens `whatsapp://send?phone=...` (file-only by default — no forced message unless you select a template or type one) and copies attached files to clipboard (`CF_HDROP`) so staff press `Ctrl+V` → `Enter`. Zero API setup and zero ban risk.
+  - **WhatsApp Business Cloud API (Optional):** Official Meta Graph API with Windows DPAPI-encrypted access token, retry/backoff, and approved template support.
+  - **Email Sending (Yahoo Mail / SMTP):** Direct per-recipient SMTP sending with attachments (preset for Yahoo Mail SSL port 465, plus Gmail, Outlook/M365, Zoho, and Custom SMTP), DPAPI-encrypted App Password, optional BCC archive copy, and blank subject/body by default.
 - **Built-In Auto-Updater:** Queries public GitHub Releases (no token needed), verifies `SHA256SUMS.txt` before executing, silently upgrades via Inno Setup while preserving `%APPDATA%\OfficeWhatsAppSender\data.db`, and relaunches.
 
 ## Local Development
